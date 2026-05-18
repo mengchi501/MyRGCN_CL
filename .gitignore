@@ -1,0 +1,10 @@
+my_plots
+output
+nohup
+pickle_files
+
+*.out
+*.ipynb
+*.txt
+*.json
+*.csv
