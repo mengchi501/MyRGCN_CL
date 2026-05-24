@@ -22,6 +22,7 @@ from src.model.GCN.distillRGCN import DistillRGCN
 from src.model.GCN.roleRGCN import RoleRGCN
 from src.model.GCN.CuberRGCN import CuberRGCN
 from src.model.GCN.distMult import DistMult
+from src.model.GCN.SpKBGATModified import SpKBGATModified
 
 from src.data_load.KnowledgeGraph import KnowledgeGraph
 from src.model.model_process import TrainBatchProcessor, EvalBatchProcessor, RGCNTrainBatchProcessor
@@ -80,6 +81,8 @@ class Hub():
             model = RoleRGCN(self.args, self.kg)
         elif self.args.cl.lower() == 'cuber':
             model = CuberRGCN(self.args, self.kg)
+        elif self.args.gcn.lower() == 'spkbgat':
+            model = SpKBGATModified(self.args, self.kg)
         else:
             model = RGCN(self.args, self.kg)
         model.to(self.args.gpu)
