@@ -40,6 +40,27 @@ def apply_ortho_grad_hook(args, h_emb, r_emb, t_emb, head, rel, tail, label):
     if t_emb.requires_grad:
         t_emb.register_hook(get_ortho_hook(corrupt_tail, t_emb.detach()))
 
+def apply_triple_weight_hook(args, h_emb, r_emb, t_emb):
+    if not getattr(args, 'triple_weight', False):
+        return
+
+    h_detached = h_emb.detach()
+    r_detached = r_emb.detach()
+    t_detached = t_emb.detach()
+
+    def get_weight_hook(other1, other2):
+        def hook(grad):
+            norm = (other1 * other2).norm(p=2, dim=1, keepdim=True) + 1e-9
+            return (grad / norm) * args.grad_weight
+        return hook
+
+    if h_emb.requires_grad:
+        h_emb.register_hook(get_weight_hook(r_detached, t_detached))
+    if r_emb.requires_grad:
+        r_emb.register_hook(get_weight_hook(h_detached, t_detached))
+    if t_emb.requires_grad:
+        t_emb.register_hook(get_weight_hook(h_detached, r_detached))
+
 class Decoder:
     def __init__(self):
         pass
@@ -90,6 +111,7 @@ class DistMult(Decoder):
         t_emb = ent_emb[tail]
 
         apply_ortho_grad_hook(args, h_emb, r_emb, t_emb, head, rel, tail, label)
+        apply_triple_weight_hook(args, h_emb, r_emb, t_emb)
 
         if self.use_cos:
             score = F.cosine_similarity(h_emb * r_emb, t_emb, dim=1) # (num_triples)
@@ -218,6 +240,7 @@ class TransE(Decoder):
         t_emb = ent_emb[tail]
 
         apply_ortho_grad_hook(args, h_emb, r_emb, t_emb, head, rel, tail, label)
+        apply_triple_weight_hook(args, h_emb, r_emb, t_emb)
 
         h_emb = self.norm_ent(h_emb)
         r_emb = self.norm_rel(r_emb)
@@ -316,6 +339,7 @@ class RotatE(Decoder):
         t_emb = ent_emb[tail]
 
         apply_ortho_grad_hook(args, h_emb, r_emb, t_emb, head, rel, tail, label)
+        apply_triple_weight_hook(args, h_emb, r_emb, t_emb)
 
         l = h_emb.shape[0]
 
