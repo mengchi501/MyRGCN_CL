@@ -44,6 +44,29 @@ class RGCN(BaseModel):
 
         self.init_decoder()
 
+        self.p = 2
+        self.q = args.alpha / 2
+
+        if args.decoder == 'RotatE':
+            self.parts = 2
+            self.register_buffer('W', torch.Tensor([[[1, 0], [0, 1]], [[0, 1], [-1, 0]]]))
+        elif args.decoder in ['DistMult', 'TransE']:
+            self.parts = 1
+            self.register_buffer('W', torch.Tensor([[[1]]]))
+        else:
+            self.parts = args.parts
+            if self.parts == 1:
+                self.register_buffer('W', torch.Tensor([[[1]]]))
+            elif self.parts == 2:
+                self.register_buffer('W', torch.Tensor([[[1, 0], [0, 1]], [[0, 1], [-1, 0]]]))
+            elif self.parts == 4:
+                self.register_buffer('W', torch.Tensor([[[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]],
+                                                        [[0, 1, 0, 0], [-1, 0, 0, 0], [0, 0, 0, 1], [0, 0, -1, 0]],
+                                                        [[0, 0, 1, 0], [0, 0, 0, -1], [-1, 0, 0, 0], [0, 1, 0, 0]],
+                                                        [[0, 0, 0, 1], [0, 0, 1, 0], [0, -1, 0, 0], [-1, 0, 0, 0]]]))
+            else:
+                self.register_buffer('W', torch.Tensor([[[1]]]))
+
         self.raw_entities = torch.tensor([])
         if getattr(self.args, 'freeze_raw_entities', False):
             self.entity_embedding.weight.register_hook(self.freeze_raw_entities_hook)
@@ -365,6 +388,67 @@ class RGCN(BaseModel):
         loss = self.decoder.loss(x, self.relation_embedding, head, rel, tail, label)
         if self.args.default_reg:
             loss += args.penalty * self.reg_loss(x)
+
+        if getattr(self.args, 'regularization', 'w/o') != 'w/o':
+            h_emb = x[head]
+            r_emb = self.relation_embedding[rel]
+            if getattr(self.args, 'concat_rel_emb', False):
+                r_emb = torch.concat([r_emb, r_emb], dim=1)
+            t_emb = x[tail]
+
+            dim = h_emb.shape[1]
+            h = h_emb.view(-1, dim // self.parts, self.parts)
+            r = r_emb.view(-1, dim // self.parts, self.parts)
+            t = t_emb.view(-1, dim // self.parts, self.parts)
+
+            if self.args.regularization == 'N3':
+                h_norm = ((torch.abs(h) ** 2).sum(2) ** 1.5).sum(1)
+                r_norm = ((torch.abs(r) ** 2).sum(2) ** 1.5).sum(1)
+                t_norm = ((torch.abs(t) ** 2).sum(2) ** 1.5).sum(1)
+            else:
+                h_norm = ((torch.abs(h) ** self.p).sum(2) ** self.q).sum(1)
+                r_norm = ((torch.abs(r) ** self.p).sum(2) ** self.q).sum(1)
+                t_norm = ((torch.abs(t) ** self.p).sum(2) ** self.q).sum(1)
+
+            hr_norm = (((torch.abs(h) ** self.p).sum(2) * (torch.abs(r) ** self.p).sum(2)) ** self.q).sum(1)
+            rt_norm = (((torch.abs(r) ** self.p).sum(2) * (torch.abs(t) ** self.p).sum(2)) ** self.q).sum(1)
+            th_norm = (((torch.abs(t) ** self.p).sum(2) * (torch.abs(h) ** self.p).sum(2)) ** self.q).sum(1)
+
+            x1 = torch.matmul(h, self.W.view(self.parts, -1))
+            x2 = torch.matmul(r, self.W.permute(1, 2, 0).contiguous().view(self.parts, -1))
+            x3 = torch.matmul(t, self.W.permute(2, 0, 1).contiguous().view(self.parts, -1))
+
+            wh_norm = (((torch.abs(x1) ** self.p).sum(2) / self.parts) ** self.q).sum(1)
+            wr_norm = (((torch.abs(x2) ** self.p).sum(2) / self.parts) ** self.q).sum(1)
+            wt_norm = (((torch.abs(x3) ** self.p).sum(2) / self.parts) ** self.q).sum(1)
+
+            x1 = torch.matmul(r.unsqueeze(-2), x1.view(-1, dim // self.parts, self.parts, self.parts)).squeeze(-2)
+            x2 = torch.matmul(t.unsqueeze(-2), x2.view(-1, dim // self.parts, self.parts, self.parts)).squeeze(-2)
+            x3 = torch.matmul(h.unsqueeze(-2), x3.view(-1, dim // self.parts, self.parts, self.parts)).squeeze(-2)
+
+            whr_norm = ((torch.abs(x1) ** self.p).sum(2) ** self.q).sum(1)
+            wrt_norm = ((torch.abs(x2) ** self.p).sum(2) ** self.q).sum(1)
+            wth_norm = ((torch.abs(x3) ** self.p).sum(2) ** self.q).sum(1)
+
+            if self.args.regularization == 'F2':
+                factor1 = torch.mean(h_norm) + torch.mean(r_norm) + torch.mean(t_norm)
+                factor2, factor3, factor4 = 0.0, 0.0, 0.0
+            elif self.args.regularization == 'N3':
+                factor1 = torch.mean(h_norm) + torch.mean(r_norm) + torch.mean(t_norm)
+                factor2, factor3, factor4 = 0.0, 0.0, 0.0
+            elif self.args.regularization == 'DURA':
+                factor1 = torch.mean(h_norm) + torch.mean(t_norm)
+                factor2, factor3 = 0.0, 0.0
+                factor4 = torch.mean(whr_norm) + torch.mean(wrt_norm)
+            elif self.args.regularization == 'IVR':
+                factor1 = torch.mean(h_norm) + torch.mean(r_norm) + torch.mean(t_norm)
+                factor2 = torch.mean(hr_norm) + torch.mean(rt_norm) + torch.mean(th_norm)
+                factor3 = torch.mean(wh_norm) + torch.mean(wr_norm) + torch.mean(wt_norm)
+                factor4 = torch.mean(whr_norm) + torch.mean(wrt_norm) + torch.mean(wth_norm)
+            else:
+                factor1, factor2, factor3, factor4 = 0.0, 0.0, 0.0, 0.0
+
+            loss += self.args.lambda1 * factor1 + self.args.lambda2 * factor2 + self.args.lambda3 * factor3 + self.args.lambda4 * factor4
     
         if self.args.use_prototype:
             proto_loss = self.args.prototype_loss_weight * self.prototype_loss(x, head, rel, tail)
