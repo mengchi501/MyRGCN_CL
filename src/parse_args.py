@@ -101,6 +101,9 @@ parser.add_argument('--build_edge_per_batch', default=False, type=str2bool, help
 parser.add_argument('--use_rgcn_traindataset', default=False, type=str2bool, help='whether to use RGCNTrainDataset or not')
 parser.add_argument('--train_batch_size', default=4096, type=int, help='training batch size')
 
+parser.add_argument('--triple_weight', default=False, type=str2bool, help='whether to use triple weights for training')
+parser.add_argument('--norm_grad', default=1.0, type=float, help='weight for gradient scaling')
+
 # Graph 
 parser.add_argument('--bidirectional', default=True, type=str2bool, help='add inverse edges in order to make the graph bidirectional')
 parser.add_argument('--split_ratio', default=0.5, type=float, help='ratio of sampling train data graph')
