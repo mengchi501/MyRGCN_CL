@@ -3,9 +3,18 @@ from torch_geometric.utils import degree
 
 import numpy as np
 import pickle
+import io
 
 from ..utils import *
 from copy import deepcopy as dcopy
+
+
+class CPU_Unpickler(pickle.Unpickler):
+    def find_class(self, module, name):
+        if module == 'torch.storage' and name == '_load_from_bytes':
+            return lambda b: torch.load(io.BytesIO(b), map_location='cpu')
+        return super().find_class(module, name)
+
 
 
 
@@ -36,7 +45,18 @@ class KnowledgeGraph():
 
         self.snapshots = {i: SnapShot(self.args) for i in range(int(self.args.snapshot_num))}
         self.combined_snapshots = {i: CombinedSnapShot(self.args) for i in range(int(self.args.snapshot_num))}
-        self.reduced_snapshots = {i: ReducedSnapShot(self.args) for i in range(int(self.args.snapshot_num))}
+        self.reduced_snapshots = {i: ReducedShot(self.args) if hasattr(self.args, "reduced_snapshots") else ReducedSnapShot(self.args) for i in range(int(self.args.snapshot_num))}
+
+        if getattr(self.args, 'whole_graph', False):
+            import os
+            for i in range(int(self.args.snapshot_num)):
+                train_facts = load_fact(os.path.join(self.args.data_path, str(i), 'train.txt'))
+                valid_facts = load_fact(os.path.join(self.args.data_path, str(i), 'valid.txt'))
+                test_facts = load_fact(os.path.join(self.args.data_path, str(i), 'test.txt'))
+                self.expand_entity_relation(train_facts)
+                self.expand_entity_relation(valid_facts)
+                self.expand_entity_relation(test_facts)
+
         self.load_data(0)
 
     def load_data(self, ss_id):
@@ -93,13 +113,38 @@ class KnowledgeGraph():
             edge_type = [r_1, r_2, ..., r_n]
         '''
         edge_h, edge_r, edge_t = [], [], []
-        if self.args.use_accumulated:
-            print('edge_index with accumulated train data')
-            edge_h, edge_t, edge_r = self.expand_kg(self.train_all, 'train', edge_h, edge_t, edge_r, hr2t_all)
+        if getattr(self.args, 'whole_graph', False):
+            print('edge_index with whole graph structure (snapshot 0 to {})'.format(int(self.args.snapshot_num) - 1))
+            # Build hr2t_all using normal snapshot facts
+            _ = []
+            if self.args.use_accumulated:
+                self.expand_kg(self.train_all, 'train', _, _, _, hr2t_all)
+            else:
+                self.expand_kg(train, 'train', _, _, _, hr2t_all)
+            self.expand_kg(valid, 'valid', _, _, _, hr2t_all)
+            self.expand_kg(test, 'test', _, _, _, hr2t_all)
+
+            w_hr2t = dict()
+            for i in range(int(self.args.snapshot_num)):
+                w_train_facts = load_fact(os.path.join(self.args.data_path, str(i), 'train.txt'))
+                w_valid_facts = load_fact(os.path.join(self.args.data_path, str(i), 'valid.txt'))
+                w_test_facts = load_fact(os.path.join(self.args.data_path, str(i), 'test.txt'))
+
+                w_train = self.fact2id(w_train_facts)
+                w_valid = self.fact2id(w_valid_facts, order=True)
+                w_test = self.fact2id(w_test_facts, order=True)
+
+                edge_h, edge_t, edge_r = self.expand_kg(w_train, 'train', edge_h, edge_t, edge_r, w_hr2t)
+                edge_h, edge_t, edge_r = self.expand_kg(w_valid, 'valid', edge_h, edge_t, edge_r, w_hr2t)
+                edge_h, edge_t, edge_r = self.expand_kg(w_test, 'test', edge_h, edge_t, edge_r, w_hr2t)
         else:
-            edge_h, edge_t, edge_r = self.expand_kg(train, 'train', edge_h, edge_t, edge_r, hr2t_all)
-        edge_h, edge_t, edge_r = self.expand_kg(valid, 'valid', edge_h, edge_t, edge_r, hr2t_all)
-        edge_h, edge_t, edge_r = self.expand_kg(test, 'test', edge_h, edge_t, edge_r, hr2t_all)
+            if self.args.use_accumulated:
+                print('edge_index with accumulated train data')
+                edge_h, edge_t, edge_r = self.expand_kg(self.train_all, 'train', edge_h, edge_t, edge_r, hr2t_all)
+            else:
+                edge_h, edge_t, edge_r = self.expand_kg(train, 'train', edge_h, edge_t, edge_r, hr2t_all)
+            edge_h, edge_t, edge_r = self.expand_kg(valid, 'valid', edge_h, edge_t, edge_r, hr2t_all)
+            edge_h, edge_t, edge_r = self.expand_kg(test, 'test', edge_h, edge_t, edge_r, hr2t_all)
 
         '''store this snapshot'''
         self.store_snapshot(ss_id, train, self.train_all, test, self.test_all, valid, self.valid_all, edge_h, edge_t, edge_r, hr2t_all)
@@ -243,6 +288,42 @@ class KnowledgeGraph():
         self.snapshots[ss_id].edge_index = build_edge_index(edge_h, edge_t).to(self.args.gpu)
         self.snapshots[ss_id].edge_type = torch.cat(
             [torch.LongTensor(edge_r), torch.LongTensor(edge_r) + 1]).to(self.args.gpu)
+
+        if getattr(self.args, 'load_edge', False):
+            import os
+            # Try absolute path first, then relative path
+            edge_index_path = f"/NAS/seungwon/MyRGCN_CL/pickle_files/add_edges/{self.args.dataset}_{ss_id}_edge_index.pkl"
+            edge_type_path = f"/NAS/seungwon/MyRGCN_CL/pickle_files/add_edges/{self.args.dataset}_{ss_id}_edge_type.pkl"
+            if not os.path.exists(edge_index_path):
+                edge_index_path = f"./pickle_files/add_edges/{self.args.dataset}_{ss_id}_edge_index.pkl"
+                edge_type_path = f"./pickle_files/add_edges/{self.args.dataset}_{ss_id}_edge_type.pkl"
+                
+            if os.path.exists(edge_index_path) and os.path.exists(edge_type_path):
+                with open(edge_index_path, 'rb') as f:
+                    loaded_edge_index = CPU_Unpickler(f).load().to(self.args.gpu)
+                with open(edge_type_path, 'rb') as f:
+                    loaded_edge_type = CPU_Unpickler(f).load().to(self.args.gpu)
+                
+                # Filter out edges with out-of-bounds entity or relation indices
+                mask = (loaded_edge_index[0] < self.snapshots[ss_id].num_entities) & \
+                       (loaded_edge_index[1] < self.snapshots[ss_id].num_entities) & \
+                       (loaded_edge_type < self.snapshots[ss_id].num_relations)
+                loaded_edge_index = loaded_edge_index[:, mask]
+                loaded_edge_type = loaded_edge_type[mask]
+
+                combined_edge_index = torch.cat([self.snapshots[ss_id].edge_index, loaded_edge_index], dim=1)
+                combined_edge_type = torch.cat([self.snapshots[ss_id].edge_type, loaded_edge_type], dim=0)
+                
+                # Remove duplicate edges based on the unique combination of (source, target, edge_type)
+                triplets = torch.stack([combined_edge_index[0], combined_edge_index[1], combined_edge_type], dim=0)
+                unique_triplets = torch.unique(triplets, dim=1)
+                
+                self.snapshots[ss_id].edge_index = unique_triplets[:2, :]
+                self.snapshots[ss_id].edge_type = unique_triplets[2, :]
+                print(f"Successfully loaded and added edge_index/edge_type from {edge_index_path} without duplicate edges")
+            else:
+                print(f"Error: edge files for dataset {self.args.dataset} snapshot {ss_id} not found.")
+
         self.snapshots[ss_id].new_entities = dcopy(list(self.new_entities))
 
         self.snapshots[ss_id].new_relations = dcopy(list(self.new_relations))
