@@ -236,6 +236,44 @@ class RGCN(BaseModel):
         
         if self.args.use_anchor:
             anchor = x
+            if getattr(self.args, 'use_sep_anchor_weight', False) and self.args.snapshot > 0:
+                if isinstance(self.args.anchor_weight_old, (list, tuple)):
+                    if self.args.snapshot < len(self.args.anchor_weight_old):
+                        w_old = self.args.anchor_weight_old[self.args.snapshot]
+                    else:
+                        w_old = self.args.anchor_weight_old[-1]
+                else:
+                    w_old = self.args.anchor_weight_old
+
+                if isinstance(self.args.anchor_weight_new, (list, tuple)):
+                    if self.args.snapshot < len(self.args.anchor_weight_new):
+                        w_new = self.args.anchor_weight_new[self.args.snapshot]
+                    else:
+                        w_new = self.args.anchor_weight_new[-1]
+                else:
+                    w_new = self.args.anchor_weight_new
+
+                old_ent_num = self.kg.snapshots[self.args.snapshot - 1].num_entities
+                anchor_weight = torch.zeros((x.size(0), 1), device=x.device, dtype=torch.float)
+                anchor_weight[:old_ent_num] = w_old
+                anchor_weight[old_ent_num:] = w_new
+            else:
+                if isinstance(self.args.anchor_weight, (list, tuple)):
+                    if self.args.snapshot < len(self.args.anchor_weight):
+                        anchor_weight = self.args.anchor_weight[self.args.snapshot]
+                    else:
+                        anchor_weight = self.args.anchor_weight[-1]
+                else:
+                    anchor_weight = self.args.anchor_weight
+
+            # Resolve base anchor weight for adaptive degree-based weight logic if enabled
+            if isinstance(self.args.anchor_weight, (list, tuple)):
+                if self.args.snapshot < len(self.args.anchor_weight):
+                    base_anchor_weight = self.args.anchor_weight[self.args.snapshot]
+                else:
+                    base_anchor_weight = self.args.anchor_weight[-1]
+            else:
+                base_anchor_weight = self.args.anchor_weight
 
         for i, conv in enumerate(self.convs):
             if self.args.use_residual:
@@ -279,7 +317,7 @@ class RGCN(BaseModel):
                 # x = weight * anchor + (1 - weight) * x
                 x = torch.where(mask.unsqueeze(1), weight * anchor + (1 - weight) * x, x)
             elif self.args.anchor_weight_ada:
-                weight = torch.full((x.size(0),), self.args.anchor_weight, device=x.device, dtype=torch.float)
+                weight = torch.full((x.size(0),), base_anchor_weight, device=x.device, dtype=torch.float)
                 
                 curr_degree = self.degree_curr
                 prev_degree = self.degree_prev
@@ -320,8 +358,8 @@ class RGCN(BaseModel):
 
                 x = weight.unsqueeze(1) * anchor + (1 - weight).unsqueeze(1) * x
             else:
-                x = self.args.anchor_weight * anchor + (1 - self.args.anchor_weight) * x
-                # x = anchor + (1 - self.args.anchor_weight) * x
+                x = anchor_weight * anchor + (1 - anchor_weight) * x
+                # x = anchor + (1 - anchor_weight) * x
                 # x = (anchor + 0.5 * x) / (1 + 0.5)
         if self.args.use_selective_embeddings and len(self.raw_entities) > 0:
             mask = torch.zeros(x.size(0), dtype=torch.bool, device=x.device)
