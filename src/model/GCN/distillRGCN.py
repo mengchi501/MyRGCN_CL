@@ -27,6 +27,7 @@ class DistillRGCN(RGCN):
         self.loss_map = {
             'logit': self.logit_distill_loss,
             'logit2': self.logit_distill_loss2,
+            'logit3': self.logit_distill_loss3,
             'cos': self.cos_distill_loss,
             'geometry': self.geometry_distill_loss,
             'dualview': self.dualview_distill_loss,
@@ -350,6 +351,20 @@ class DistillRGCN(RGCN):
                 teacher_probs = F.softmax(teacher_scores / self.args.temperature, dim=1)
                 
                 chunk_loss = F.kl_div(log_student_probs, teacher_probs, reduction='sum')
+            elif self.args.threshold_logit > 0:
+                mask = teacher_scores > self.args.threshold_logit
+                
+                row_has_true = mask.any(dim=1, keepdim=True)
+                max_mask = teacher_scores == teacher_scores.max(dim=1, keepdim=True)[0]
+                mask = mask | (~row_has_true & max_mask)
+
+                masked_teacher_scores = teacher_scores.masked_fill(~mask, -1e9)
+                masked_student_scores = student_scores.masked_fill(~mask, -1e9)
+                
+                log_student_probs = F.log_softmax(masked_student_scores / self.args.temperature, dim=1)
+                teacher_probs = F.softmax(masked_teacher_scores / self.args.temperature, dim=1)
+                
+                chunk_loss = F.kl_div(log_student_probs, teacher_probs, reduction='sum')
             else:
                 log_student_probs = F.log_softmax(student_scores / self.args.temperature, dim=1)
                 teacher_probs = F.softmax(teacher_scores / self.args.temperature, dim=1)
@@ -393,6 +408,28 @@ class DistillRGCN(RGCN):
                     aug_train_data = build_augmented_facts(self.kg, int(self.args.augment_num), teacher=self)
                 else:  # augment_method == 2
                     aug_train_data = build_augmented_facts2(self.kg, int(self.args.augment_num), teacher=self)
+            
+            if getattr(self.args, 'filter_logit_data', False):
+                curr_train_data = self.kg.snapshots[self.args.snapshot].train_new
+                if isinstance(curr_train_data, list):
+                    curr_train_data = np.array(curr_train_data)
+                elif torch.is_tensor(curr_train_data):
+                    curr_train_data = curr_train_data.cpu().numpy()
+                
+                num_old_ent = self.kg.snapshots[self.args.snapshot - 1].num_entities
+                new_ent_mask = curr_train_data[:, 2] >= num_old_ent
+                filtered_pairs = curr_train_data[new_ent_mask][:, :2]
+                filtered_pairs_set = set(map(tuple, filtered_pairs.tolist()))
+                
+                if torch.is_tensor(aug_train_data):
+                    aug_pairs = aug_train_data[:, :2].cpu().numpy()
+                    mask = torch.tensor([tuple(p) not in filtered_pairs_set for p in aug_pairs], dtype=torch.bool, device=aug_train_data.device)
+                else:
+                    aug_pairs = np.array(aug_train_data)[:, :2]
+                    mask = np.array([tuple(p) not in filtered_pairs_set for p in aug_pairs])
+                
+                aug_train_data = aug_train_data[mask]
+
             head = aug_train_data[:, 0]
             rel = aug_train_data[:, 1]
         elif self.args.use_memory_replay:
@@ -507,8 +544,26 @@ class DistillRGCN(RGCN):
                 teacher_scores, top_indices = torch.topk(teacher_scores, k=self.args.logit_top_k, dim=1)
                 student_scores = student_scores.gather(1, top_indices)
 
-                log_student_probs = F.log_softmax(student_scores / self.args.temperature, dim=1)
-                teacher_probs = F.softmax(teacher_scores / self.args.temperature, dim=1)
+                if self.args.cossim_logit:
+                    target = torch.ones(student_scores.size(0)).to(self.args.gpu)
+                    chunk_loss = F.cosine_embedding_loss(student_scores, teacher_scores, target, reduction='sum')
+                else:
+                    log_student_probs = F.log_softmax(student_scores / self.args.temperature, dim=1)
+                    teacher_probs = F.softmax(teacher_scores / self.args.temperature, dim=1)
+                    
+                    chunk_loss = F.kl_div(log_student_probs, teacher_probs, reduction='sum')
+            elif self.args.use_threshold_logit:
+                mask = teacher_scores > self.args.threshold_logit
+                
+                row_has_true = mask.any(dim=1, keepdim=True)
+                max_mask = teacher_scores == teacher_scores.max(dim=1, keepdim=True)[0]
+                mask = mask | (~row_has_true & max_mask)
+
+                masked_teacher_scores = teacher_scores.masked_fill(~mask, -1e9)
+                masked_student_scores = student_scores.masked_fill(~mask, -1e9)
+                
+                log_student_probs = F.log_softmax(masked_student_scores / self.args.temperature, dim=1)
+                teacher_probs = F.softmax(masked_teacher_scores / self.args.temperature, dim=1)
                 
                 chunk_loss = F.kl_div(log_student_probs, teacher_probs, reduction='sum')
             elif self.args.sep_logit:
@@ -524,7 +579,10 @@ class DistillRGCN(RGCN):
 
                     chunk_loss += F.kl_div(log_student_probs, teacher_probs, reduction='sum')
             else: 
-                if not self.args.reverse_kl: # General Logit distillation 
+                if self.args.norm_logit: # Normalized Logit distillation 
+                    target = torch.ones(student_scores.size(0)).to(self.args.gpu)
+                    chunk_loss = F.cosine_embedding_loss(student_scores, teacher_scores, target, reduction='sum')
+                elif not self.args.reverse_kl: # General Logit distillation 
                     log_student_probs = F.log_softmax(student_scores / self.args.temperature, dim=1)
                     teacher_probs = F.softmax(teacher_scores / self.args.temperature, dim=1)
                     
@@ -586,6 +644,179 @@ class DistillRGCN(RGCN):
 
             snapshot_rel_cnt = [0] * self.args.snapshot
             snapshot_appearance_sum = [0.0] * self.args.snapshot  # sum of counts per snapshot
+            for r, c in zip(unique_relations, rel_counts):
+                s = self.is_snapshot_relation(r, self.args.snapshot)
+                snapshot_rel_cnt[s] += 1
+                snapshot_appearance_sum[s] += c.item()
+            
+            rel_avg_appearance = rel_counts.float().mean().item()
+            rel_std_appearance = rel_counts.float().std().item()
+
+            self.args.logger.info(f'  num_relation_types: {unique_relations.size(0)}')
+            self.args.logger.info(f'  Average appearance in rel: {rel_avg_appearance:.4f}')
+            self.args.logger.info(f'  Std dev of appearance in rel: {rel_std_appearance:.4f}')
+            self.args.logger.info(f'  snapshot cnt: {" ".join(list(map(str, snapshot_rel_cnt)))}')
+
+            self.printed_valid_samples = True
+
+        return total_loss / num_valid_samples
+
+    def logit_distill_loss3(self, x, head, rel, tail):
+        chunk_size = self.args.batch_size
+
+        num_old_ent = self.kg.snapshots[self.args.snapshot - 1].num_entities
+        num_old_rel = self.kg.snapshots[self.args.snapshot - 1].num_relations
+
+        x_old = self.get_buffer(f'old_data_{self.args.snapshot - 1}_x').to(self.args.gpu)
+        rel_emb_old = self.get_buffer(f'old_data_{self.args.snapshot - 1}_rel_emb').to(self.args.gpu)
+
+        if self.args.prev_train_logit:
+            prev_train_data = build_facts(self.kg.snapshots[self.args.snapshot - 1].train_new)
+            head = prev_train_data[:, 0]
+            rel = prev_train_data[:, 1]
+        elif self.args.augment_train_logit:
+            if self.args.augment_fixed:
+                aug_train_data = self.fixed_aug_data
+            elif self.args.augment_train_logit == 'pseudo':
+                if self.args.augment_method == 1:
+                    aug_train_data = build_augmented_facts(self.kg, int(len(self.kg.snapshots[self.args.snapshot - 1].train_new) * self.args.augment_ratio))
+                else:  # augment_method == 2
+                    aug_train_data = build_augmented_facts2(self.kg, int(len(self.kg.snapshots[self.args.snapshot - 1].train_new) * self.args.augment_ratio))
+            else:
+                if self.args.augment_method == 1:
+                    aug_train_data = build_augmented_facts(self.kg, int(self.args.augment_num), teacher=self)
+                else:  # augment_method == 2
+                    aug_train_data = build_augmented_facts2(self.kg, int(self.args.augment_num), teacher=self)
+            
+            if getattr(self.args, 'filter_logit_data', False):
+                curr_train_data = self.kg.snapshots[self.args.snapshot].train_new
+                if isinstance(curr_train_data, list):
+                    curr_train_data = np.array(curr_train_data)
+                elif torch.is_tensor(curr_train_data):
+                    curr_train_data = curr_train_data.cpu().numpy()
+                
+                num_old_ent = self.kg.snapshots[self.args.snapshot - 1].num_entities
+                new_ent_mask = curr_train_data[:, 2] >= num_old_ent
+                filtered_pairs = curr_train_data[new_ent_mask][:, :2]
+                filtered_pairs_set = set(map(tuple, filtered_pairs.tolist()))
+                
+                if torch.is_tensor(aug_train_data):
+                    aug_pairs = aug_train_data[:, :2].cpu().numpy()
+                    mask = torch.tensor([tuple(p) not in filtered_pairs_set for p in aug_pairs], dtype=torch.bool, device=aug_train_data.device)
+                else:
+                    aug_pairs = np.array(aug_train_data)[:, :2]
+                    mask = np.array([tuple(p) not in filtered_pairs_set for p in aug_pairs])
+                
+                aug_train_data = aug_train_data[mask]
+
+            head = aug_train_data[:, 0]
+            rel = aug_train_data[:, 1]
+        elif self.args.use_memory_replay:
+            mem_train_data = self.memory_replay_data
+            head = mem_train_data[:, 0]
+            rel = mem_train_data[:, 1]
+        elif self.args.use_custom_data:
+            head = self.custom_data[:, 0]
+            rel = self.custom_data[:, 1]
+        elif self.args.uniform_sample:
+            head = self.uniform_sample_data[:, 0]
+            rel = self.uniform_sample_data[:, 1]
+        if self.args.unique:
+            unique_head_rel = torch.unique(torch.stack([head, rel], dim=1), dim=0)
+            head = unique_head_rel[:, 0]
+            rel = unique_head_rel[:, 1]
+
+        if getattr(self.args, 'filter_train_logit', False):
+            step = self.args.neg_ratio + 1
+            pos_idx = torch.arange(0, head.size(0), step, device=head.device)
+            head = head[pos_idx]
+            rel = rel[pos_idx]
+            tail = tail[pos_idx]
+
+        total_loss = 0.0
+        num_valid_samples = 0
+        num_samples = head.size(0)
+
+        tau = getattr(self.args, 'temperature', 1.0)
+        alpha = getattr(self.args, 'alpha', 1.0)
+        beta = getattr(self.args, 'beta', 1.0)
+
+        def Z_score(logits):
+            mean = logits.mean(dim=1, keepdim=True)
+            stdv = logits.std(dim=1, keepdim=True)
+            return (logits - mean) / (1e-7 + stdv)
+
+        for i in range(0, num_samples, chunk_size):
+            head_chunk = head[i : i + chunk_size]
+            rel_chunk = rel[i : i + chunk_size]
+
+            mask = (head_chunk < num_old_ent) & (rel_chunk < num_old_rel)
+            
+            if not mask.any():
+                continue
+
+            head_chunk = head_chunk[mask]
+            rel_chunk = rel_chunk[mask]
+
+            with torch.no_grad():
+                teacher_scores = self.decoder.predict(
+                    x_old,
+                    rel_emb_old,
+                    head_chunk,
+                    rel_chunk,
+                    self.kg
+                )
+
+            student_scores = self.decoder.predict(
+                x, 
+                self.relation_embedding[:num_old_rel], 
+                head_chunk, 
+                rel_chunk, 
+                self.kg
+            )
+
+            # Calculate the Inter-Class Distillation Loss:
+            q_t_inter = F.softmax(Z_score(teacher_scores) / tau, dim=1)
+            q_s_inter = F.softmax(Z_score(student_scores)[:, :num_old_ent] / tau, dim=1)
+            kld_inter = F.kl_div(torch.log(q_s_inter + 1e-8), q_t_inter, reduction='none')
+            L_inter = (kld_inter.sum(dim=1, keepdim=True) * (tau ** 2)).mean()
+
+            # Calculate the Intra-Class Distillation Loss:
+            q_t_intra = F.softmax(Z_score(teacher_scores.t()) / tau, dim=1)
+            q_s_intra = F.softmax(Z_score(student_scores.t())[:num_old_ent, :] / tau, dim=1)
+            kld_intra = F.kl_div(torch.log(q_s_intra + 1e-8), q_t_intra, reduction='none')
+            L_intra = (kld_intra.sum(dim=1, keepdim=True) * (tau ** 2)).mean()
+
+            chunk_loss = alpha * L_inter + beta * L_intra
+
+            total_loss += chunk_loss * head_chunk.size(0)
+            num_valid_samples += head_chunk.size(0)
+
+        if num_valid_samples == 0:
+            return torch.tensor(0.0).to(self.args.gpu)
+
+        if not self.printed_valid_samples:
+            self.args.logger.info(f'num_valid_samples: {num_valid_samples}')
+            unique_heads, head_counts = torch.unique(head, return_counts=True)
+            unique_relations, rel_counts = torch.unique(rel, return_counts=True)
+
+            snapshot_head_cnt = [0] * self.args.snapshot
+            snapshot_appearance_sum = [0.0] * self.args.snapshot
+            for h, c in zip(unique_heads, head_counts):
+                s = self.is_snapshot_entity(h, self.args.snapshot)
+                snapshot_head_cnt[s] += 1
+                snapshot_appearance_sum[s] += c.item()
+            
+            head_avg_appearance = head_counts.float().mean().item()
+            head_std_appearance = head_counts.float().std().item()
+
+            self.args.logger.info(f'  num_entity_types: {unique_heads.size(0)}')
+            self.args.logger.info(f'  Average appearance in head: {head_avg_appearance:.4f}')
+            self.args.logger.info(f'  Std dev of appearance in head: {head_std_appearance:.4f}')
+            self.args.logger.info(f'  snapshot cnt: {" ".join(list(map(str, snapshot_head_cnt)))}')
+
+            snapshot_rel_cnt = [0] * self.args.snapshot
+            snapshot_appearance_sum = [0.0] * self.args.snapshot
             for r, c in zip(unique_relations, rel_counts):
                 s = self.is_snapshot_relation(r, self.args.snapshot)
                 snapshot_rel_cnt[s] += 1
@@ -1054,6 +1285,28 @@ class DistillRGCN(RGCN):
                     aug_train_data = build_augmented_facts(self.kg, int(self.args.augment_num), teacher=self)
                 else:  # augment_method == 2
                     aug_train_data = build_augmented_facts2(self.kg, int(self.args.augment_num), teacher=self)
+
+            if getattr(self.args, 'filter_logit_data', False):
+                curr_train_data = self.kg.snapshots[self.args.snapshot].train_new
+                if isinstance(curr_train_data, list):
+                    curr_train_data = np.array(curr_train_data)
+                elif torch.is_tensor(curr_train_data):
+                    curr_train_data = curr_train_data.cpu().numpy()
+                
+                num_old_ent = self.kg.snapshots[self.args.snapshot - 1].num_entities
+                new_ent_mask = curr_train_data[:, 2] >= num_old_ent
+                filtered_pairs = curr_train_data[new_ent_mask][:, :2]
+                filtered_pairs_set = set(map(tuple, filtered_pairs.tolist()))
+                
+                if torch.is_tensor(aug_train_data):
+                    aug_pairs = aug_train_data[:, :2].cpu().numpy()
+                    mask = torch.tensor([tuple(p) not in filtered_pairs_set for p in aug_pairs], dtype=torch.bool, device=aug_train_data.device)
+                else:
+                    aug_pairs = np.array(aug_train_data)[:, :2]
+                    mask = np.array([tuple(p) not in filtered_pairs_set for p in aug_pairs])
+                
+                aug_train_data = aug_train_data[mask]
+
             head = aug_train_data[:, 0]
             rel = aug_train_data[:, 1]
         elif self.args.use_memory_replay:
@@ -1564,7 +1817,7 @@ class DistillRGCN(RGCN):
             log_msg = f"ori_loss: {ori_loss.item():.4f}"
 
             for name, weight, func in self.distill_losses:
-                if name in ['logit', 'logit2', 'query_cossim_kl']:
+                if name in ['logit', 'logit2', 'logit3', 'query_cossim_kl']:
                     l = func(x, head, rel, tail)
                 elif name == 'prototype':
                     l = func(x, head, rel)

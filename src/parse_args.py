@@ -169,6 +169,12 @@ parser.add_argument('--filter_train_logit', default=False, type=str2bool, help='
 parser.add_argument('--dynamic_distill', default=False, type=str2bool, help='whether to use dynamic logit distillation')
 parser.add_argument('--matching_old_new', default='', type=str, help='how to match the logit scores of old and new entities for logit distillation', choices=['mmd', 'moment'])
 parser.add_argument('--sep_logit', default=False, type=str2bool, help='whether to use separated logit distillation')
+parser.add_argument('--norm_logit', default=False, type=str2bool, help='whether to use normalized logits')
+parser.add_argument('--cossim_logit', default=False, type=str2bool, help='whether to use cosine similarity loss for logit distillation')
+parser.add_argument('--alpha', default=1.0, type=float, help='distillation weight for inter class logit distillation')
+parser.add_argument('--beta', default=1.0, type=float, help='distillation weight for intra class logit distillation')
+parser.add_argument('--use_threshold_logit', default=False, type=str2bool, help='whether to use threshold logit')
+parser.add_argument('--threshold_logit', default=0.0, type=float, help='threshold value for logit values to be included in logit distillation loss')
 
 # Augmented Logit distillation
 parser.add_argument('--augment_train_logit', default='', type=str, help='use augmented train data for logit distillation', choices=['pseudo', 'confidence', 'logit', 'query_energy', 'relation_aug', 'conf_logit', 'conf_logit_per_snapshot'])
@@ -188,12 +194,14 @@ parser.add_argument('--force_coverage', default=False, type=str2bool, help='whet
 parser.add_argument('--target_coverage_ent', default=5, type=int, help='target coverage of entities')
 parser.add_argument('--target_coverage_rel', default=5, type=int, help='target coverage of relations')
 parser.add_argument('--max_iter', default=1000, type=int, help='max iteration for force coverage')
+parser.add_argument('--filter_logit_data', default=False, type=str2bool, help='whether to filter out augmented logit distillation data according to the current training data')
 
 parser.add_argument('--reverse_kl', default=False, type=str2bool, help='whether to use reverse KL divergence for logit distillation')
 
 # Decoupled Knowledge Distillation 
 parser.add_argument('--decoupled', default=False, type=str2bool, help='whether to use decoupled knowledge distillation')
 parser.add_argument('--binary_decoupled', default=True, type=str2bool, help='whether to use binary decoupled knowledge distillation')
+parser.add_argument('--filter_logit_data', default=False, type=str2bool, help='whether to filter out augmented logit distillation data according to the current training data')
 parser.add_argument('--decoupled_target', default=1.0, type=float, help='weight for target distribution of decoupled knowledge distillation')
 parser.add_argument('--decoupled_nontarget', default=1.0, type=float, help='weight for non-target distribution of decoupled knowledge distillation')
 # parser.add_argument('--decoupled_temperature', default=1.0, type=float, help='temperature for decoupled knowledge distillation')
